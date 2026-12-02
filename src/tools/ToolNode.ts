@@ -151,6 +151,7 @@ import { Constants, GraphEvents, CODE_EXECUTION_TOOLS } from '@/common';
 import { ProviderTextProtectionError } from '@/protection/providerText';
 import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import {
+  canRewriteToolCalls,
   resolveDispatchedCall,
   resolveToolDispatch,
   rewriteDispatchedToolCalls,
@@ -1705,14 +1706,20 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
 
   private toModelToolCall(toolCall: t.ProcessedToolCall): t.ProcessedToolCall {
     const call = this.dispatcherCalls.get(toolCall.id);
-    return call == null
-      ? toolCall
-      : {
-        ...toolCall,
-        name: call.name,
-        args: serializeToolContentBounded(call.args, this.maxToolResultChars),
-        dispatched: { name: toolCall.name, args: toolCall.args },
-      };
+    if (call == null) {
+      return toolCall;
+    }
+    const { resolved_args, ...modelCall } = toolCall;
+    return {
+      ...modelCall,
+      name: call.name,
+      args: serializeToolContentBounded(call.args, this.maxToolResultChars),
+      dispatched: {
+        name: toolCall.name,
+        args: toolCall.args,
+        ...(resolved_args != null && { resolved_args }),
+      },
+    };
   }
 
   private toModelMessages(
@@ -6455,11 +6462,19 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             ),
           })
           : undefined;
-      if (rewrittenDispatches.size > 0 && canPromoteInvalidCalls) {
-        promotedAiMessage = rewriteDispatchedToolCalls(
-          promotedAiMessage ?? aiMessage,
-          rewrittenDispatches
-        );
+      if (rewrittenDispatches.size > 0) {
+        if (canPromoteInvalidCalls && canRewriteToolCalls(aiMessage)) {
+          promotedAiMessage = rewriteDispatchedToolCalls(
+            promotedAiMessage ?? aiMessage,
+            rewrittenDispatches
+          );
+        } else {
+          // The history keeps the direct call, so its result keeps the
+          // target's name, as for a Send.
+          for (const id of rewrittenDispatches.keys()) {
+            this.dispatcherCalls.delete(id);
+          }
+        }
       }
 
       if (this.eventDrivenMode && filteredCalls.length > 0) {
