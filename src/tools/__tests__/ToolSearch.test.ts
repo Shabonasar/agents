@@ -5,7 +5,7 @@
  */
 import { describe, it, expect } from '@jest/globals';
 import { webcrypto as nodeWebcrypto } from 'node:crypto';
-import type { ToolMetadata, LCToolRegistry } from '@/types';
+import type { LCTool, ToolMetadata, LCToolRegistry } from '@/types';
 import {
   sanitizeRegex,
   escapeRegexSpecialChars,
@@ -1624,7 +1624,7 @@ describe('tool_search mcp_server filtering', () => {
 });
 
 describe('createToolSearch with a dispatcher', () => {
-  const registry = new Map([
+  const registry = new Map<string, LCTool>([
     [
       'lookup_order_mcp_shop',
       {
@@ -1636,7 +1636,7 @@ describe('createToolSearch with a dispatcher', () => {
     ],
   ]);
   const search = async (
-    toolDispatch?: string
+    toolDispatch?: boolean
   ): Promise<{
     tools: Array<{ name: string; parameters?: unknown }>;
     call_with?: string;
@@ -1653,7 +1653,7 @@ describe('createToolSearch with a dispatcher', () => {
     );
 
   it('returns full names and schemas and points to the dispatcher', async () => {
-    const result = await search('call_tool');
+    const result = await search(true);
     expect(result.tools[0]).toMatchObject({
       name: 'lookup_order_mcp_shop',
       parameters: { properties: { order: { type: 'string' } } },
@@ -1669,7 +1669,7 @@ describe('createToolSearch with a dispatcher', () => {
   });
 
   it('sends found deferred tools to the dispatcher and keeps an already-loaded hit direct', async () => {
-    const mixed = new Map([
+    const mixed = new Map<string, LCTool>([
       ...registry,
       [
         'order_status',
@@ -1689,7 +1689,7 @@ describe('createToolSearch with a dispatcher', () => {
         await createToolSearch({
           mode: 'local',
           toolRegistry: mixed as never,
-          toolDispatch: 'call_tool',
+          toolDispatch: true,
         }).invoke({ query: 'order_status order' })
       )
     ) as {
@@ -1709,7 +1709,7 @@ describe('createToolSearch with a dispatcher', () => {
   });
 
   it('keeps a found code-only tool with code execution, not the dispatcher', async () => {
-    const mixed = new Map([
+    const mixed = new Map<string, LCTool>([
       ...registry,
       [
         'bulk_export',
@@ -1727,7 +1727,7 @@ describe('createToolSearch with a dispatcher', () => {
         await createToolSearch({
           mode: 'local',
           toolRegistry: mixed as never,
-          toolDispatch: 'call_tool',
+          toolDispatch: true,
         }).invoke({ query: 'order' })
       )
     ) as {
@@ -1741,6 +1741,58 @@ describe('createToolSearch with a dispatcher', () => {
     expect(result.call_with).toContain(
       'callable_from: code_execution only run from code execution'
     );
+  });
+
+  it('offers a tool canDispatch rejects only where the model can call it', async () => {
+    const tools = new Map<string, LCTool>([
+      ...registry,
+      [
+        'refund_order_mcp_shop',
+        {
+          name: 'refund_order_mcp_shop',
+          description: 'Refunds an order.',
+          parameters: { type: 'object', properties: {} },
+          defer_loading: true,
+        },
+      ],
+      [
+        'export_orders_mcp_shop',
+        {
+          name: 'export_orders_mcp_shop',
+          description: 'Exports order rows.',
+          parameters: { type: 'object', properties: {} },
+          defer_loading: true,
+          allowed_callers: ['direct', 'code_execution'],
+        },
+      ],
+    ]);
+    const search = createToolSearch({
+      mode: 'local',
+      toolRegistry: tools,
+      toolDispatch: {
+        canDispatch: (name) => name === 'lookup_order_mcp_shop',
+      },
+    });
+    const result = JSON.parse(String(await search.invoke({ query: 'order' }))) as {
+      tools: Array<{
+        name: string;
+        parameters?: unknown;
+        callable_from?: string;
+      }>;
+    };
+    const byName = new Map(result.tools.map((entry) => [entry.name, entry]));
+
+    expect([...byName.keys()].sort()).toEqual([
+      'export_orders_mcp_shop',
+      'lookup_order_mcp_shop',
+    ]);
+    expect(byName.get('lookup_order_mcp_shop')?.parameters).toBeDefined();
+    expect(byName.get('export_orders_mcp_shop')).toMatchObject({
+      callable_from: 'code_execution',
+    });
+    expect(byName.get('export_orders_mcp_shop')?.parameters).toBeUndefined();
+    expect(search.description).toContain('lookup_order');
+    expect(search.description).not.toContain('refund_order');
   });
 });
 
