@@ -341,6 +341,7 @@ export type ToolEndEvent = {
     outcome?: string;
     ref?: string;
     unresolved_refs?: string[];
+    resolved_args?: string;
   };
   /** The content index of the tool call */
   index: number;

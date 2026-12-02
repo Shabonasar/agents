@@ -866,10 +866,28 @@ describe('custom chat model class smoke tests', () => {
       return combined?.response_metadata[OPENAI_RESPONSES_ORIGIN_KEY];
     };
 
-    expect(await stamp()).toBe(getResponsesReplayOrigin('gpt-5', ''));
-    expect(await stamp('https://proxy.example/v1')).toBe(
-      getResponsesReplayOrigin('gpt-5', 'https://proxy.example/v1')
-    );
+    const envBaseURL = process.env.OPENAI_BASE_URL;
+    try {
+      delete process.env.OPENAI_BASE_URL;
+      expect(await stamp()).toBe(getResponsesReplayOrigin('gpt-5', ''));
+      expect(await stamp('https://proxy.example/v1')).toBe(
+        getResponsesReplayOrigin('gpt-5', 'https://proxy.example/v1')
+      );
+      /** The SDK routes an unset baseURL through OPENAI_BASE_URL. */
+      process.env.OPENAI_BASE_URL = 'https://env-proxy.example/v1';
+      expect(await stamp()).toBe(
+        getResponsesReplayOrigin('gpt-5', 'https://env-proxy.example/v1')
+      );
+      expect(await stamp('https://proxy.example/v1')).toBe(
+        getResponsesReplayOrigin('gpt-5', 'https://proxy.example/v1')
+      );
+    } finally {
+      if (envBaseURL == null) {
+        delete process.env.OPENAI_BASE_URL;
+      } else {
+        process.env.OPENAI_BASE_URL = envBaseURL;
+      }
+    }
   });
 
   it('removes replay positions on a text-only terminal response', async () => {
@@ -1219,6 +1237,24 @@ describe('custom chat model class smoke tests', () => {
       expectNeutralizedAzureResponsesRequest(request);
     }
     expect(JSON.stringify(message.toJSON())).toBe(originalSerialized);
+  });
+
+  it('gives Azure Responses a different replay origin per base URL', () => {
+    const origin = (baseURL?: string): string =>
+      (
+        new AzureChatOpenAI({
+          ...baseAzureFields,
+          ...(baseURL != null && { configuration: { baseURL } }),
+        }) as unknown as { responses: { replayOrigin: string } }
+      ).responses.replayOrigin;
+
+    expect(origin('https://a.example/openai')).toBe(
+      origin('https://a.example/openai')
+    );
+    expect(origin('https://a.example/openai')).not.toBe(
+      origin('https://b.example/openai')
+    );
+    expect(origin()).not.toBe(origin('https://a.example/openai'));
   });
 
   it('sanitizes persisted preempted history on direct Azure Responses generation', async () => {

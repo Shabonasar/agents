@@ -16,6 +16,8 @@ import type {
 import type { RunnableConfig, Runnable } from '@langchain/core/runnables';
 import type { ExactTokenCountCache } from '@/llm/contextPressureMeter';
 import type * as t from '@/types';
+import type { BedrockTailCacheOptions,
+  PromptCacheTtl } from '@/messages/cache';
 import {
   type CallerCapabilityProjection,
   allowsToolCaller,
@@ -28,7 +30,9 @@ import {
 } from '@/tools/CallerCapabilities';
 import {
   addTailCacheControl,
+  isSyntheticMetaMessage,
   addBedrockTailCacheControl,
+  isNovaModelId,
   stripBedrockCacheControl,
   stripAnthropicCacheControl,
   addCacheControlToStablePrefixMessages,
@@ -38,7 +42,7 @@ import {
   resolveBedrockPromptCacheTtl,
   supportsBedrockToolCache,
   cloneMessage,
-  type PromptCacheTtl,
+  getCacheControl,
 } from '@/messages/cache';
 import {
   isProgrammaticRunnerAutoBound,
@@ -52,6 +56,9 @@ import {
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
   createPruneMessages,
+  findLastIndex,
+  getProviderMessageProvenance,
+  isSyntheticProviderContextMessage,
   syncBudgetDerivedFields,
 } from '@/messages';
 import {
@@ -98,15 +105,135 @@ type PromptCacheProvider = Providers.ANTHROPIC | Providers.OPENROUTER;
 /** Anthropic's limit of cache_control blocks per request. */
 const MAX_PROMPT_CACHE_BREAKPOINTS = 4;
 
+/** The last messages the Bedrock tail marker can land on or be stripped from. */
+const BEDROCK_TAIL_WINDOW = 8;
+
+function hasMarkerBefore(
+  messages: readonly BaseMessage[],
+  end: number
+): boolean {
+  for (let i = 0; i < end; i++) {
+    const content = messages[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        ('cachePoint' in block || 'cache_control' in block)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * The messages before `end` without their cache points, in one read of their blocks: only a marked
+ * message is cloned, and a system message keeps its checkpoint, as the full pass keeps it.
+ * `undefined` at an Anthropic marker, which only the full pass removes.
+ */
+function stripOlderCachePoints(
+  messages: readonly BaseMessage[],
+  end: number
+): BaseMessage[] | undefined {
+  const result = messages.slice(0, end);
+  for (let i = 0; i < end; i++) {
+    const content = result[i].content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    let marked = false;
+    for (const block of content) {
+      if (typeof block !== 'object') {
+        continue;
+      }
+      if ('cache_control' in block) {
+        return undefined;
+      }
+      marked ||= 'cachePoint' in block;
+    }
+    if (marked && result[i].getType() !== 'system') {
+      result[i] = stripBedrockCacheControl([result[i]])[0];
+    }
+  }
+  return result;
+}
+
+/**
+ * `addBedrockTailCacheControl` over the history's last messages only. It walks every content block
+ * of every message it visits, so the older messages are kept as they are, apart from dropping
+ * their cache points: the Graph's pass leaves a second one on an earlier human message, often
+ * outside the window. Falls back to the whole history for an Anthropic marker, or when no message
+ * in the window can hold the marker, so the result is the same.
+ */
+function addBedrockTailWithinWindow(
+  messages: BaseMessage[],
+  ttl: PromptCacheTtl | undefined,
+  options: BedrockTailCacheOptions
+): BaseMessage[] {
+  const start = messages.length - BEDROCK_TAIL_WINDOW;
+  const older = start > 0 ? stripOlderCachePoints(messages, start) : undefined;
+  if (older == null) {
+    return addBedrockTailCacheControl(messages, ttl, options);
+  }
+  const window = addBedrockTailCacheControl(
+    messages.slice(start),
+    ttl,
+    options
+  );
+  if (!hasMarkerBefore(window, window.length)) {
+    return addBedrockTailCacheControl(messages, ttl, options);
+  }
+  for (const message of window) {
+    older.push(message);
+  }
+  return older;
+}
+
+/**
+ * Drops the earliest message cache points until the request fits Bedrock's limit. The tail ones
+ * stay: they write what the next call reads. A system message's checkpoints stay too.
+ */
+function dropEarliestCachePoints(
+  body: BaseMessage[],
+  excess: number
+): BaseMessage[] {
+  const result = [...body];
+  let left = excess;
+  for (let i = 0; i < result.length && left > 0; i++) {
+    const message = result[i];
+    if (message.getType() === 'system') {
+      continue;
+    }
+    const points = countMarkedBlocks([message], 'cachePoint');
+    if (points === 0) {
+      continue;
+    }
+    result[i] = stripBedrockCacheControl([message])[0];
+    left -= points;
+  }
+  return result;
+}
+
+/** Cache markers already in the body; runs on every cached request, so it counts without copying. */
 function countMarkedBlocks(
   messages: BaseMessage[],
   marker: 'cache_control' | 'cachePoint'
 ): number {
-  return messages
-    .flatMap((message) =>
-      Array.isArray(message.content) ? message.content : []
-    )
-    .filter((block) => typeof block === 'object' && marker in block).length;
+  let count = 0;
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (typeof block === 'object' && marker in block) {
+        count++;
+      }
+    }
+  }
+  return count;
 }
 
 type ProgrammaticToolInstructionTarget = {
@@ -123,6 +250,41 @@ type ProgrammaticToolInstructionTarget = {
  * bounds spend as much as it bounds the compaction loop.
  */
 const MAX_SUMMARIZATION_FAILURES = 3;
+
+/**
+ * User-role context the SDK builds, such as tool history folded for an agent
+ * without tools or the payload `projectArtifactPayload` appends for a tool's
+ * images. Provenance survives the copies legacy formatting makes: a fold's
+ * starts with a synthetic part, and a tool payload's names no user part.
+ */
+function isProviderContextMessage(message: BaseMessage): boolean {
+  if (isSyntheticProviderContextMessage(message)) {
+    return true;
+  }
+  const parts = getProviderMessageProvenance(message)?.parts ?? [];
+  return (
+    parts.length > 0 &&
+    (parts.some((part) => part.attribution === 'synthetic') ||
+      !parts.some((part) => part.attribution === 'user'))
+  );
+}
+
+/** The user's own message: not a cue, a skill prime or context the SDK built. */
+function isUserMessage(message: BaseMessage): boolean {
+  return (
+    message.getType() === 'human' &&
+    !isSyntheticMetaMessage(message) &&
+    !isProviderContextMessage(message)
+  );
+}
+
+/** Whether a message carries a cache breakpoint. */
+function hasCacheMarker(message: BaseMessage): boolean {
+  return (
+    Array.isArray(message.content) &&
+    message.content.some((block) => getCacheControl(block) != null)
+  );
+}
 
 /**
  * Encapsulates agent-specific state that can vary between agents in a multi-agent system
@@ -1135,15 +1297,15 @@ export class AgentContext {
     }
 
     const promptCacheProvider = this.getPromptCacheProvider();
+    const anchorsOnUser = this.anchorsPromptCacheOnUser(promptCacheProvider);
     /**
      * Bedrock reads `tools`, `system` and `messages` in that order, so text after the
      * last system checkpoint sits in front of the whole history and a changing tail
      * there misses every message checkpoint. With prompt caching the tail moves behind
-     * the history, as for Anthropic.
+     * the history, as for Anthropic, even without stable instructions: per-turn text
+     * left in the system message would invalidate the cached prefix on every turn.
      */
     const bedrockCache = this.hasBedrockPromptCache();
-    // Moved also without stable instructions: per-turn text left in the system
-    // message would sit ahead of the history and invalidate it on every turn.
     const shouldMoveDynamicInstructions =
       (promptCacheProvider != null || bedrockCache) && dynamicInstructions !== '';
     const movedBedrockTail = bedrockCache && shouldMoveDynamicInstructions;
@@ -1177,6 +1339,23 @@ export class AgentContext {
           !this.summaryAsMessage &&
           this._summaryLocation === 'user_message' &&
           this.hasSummary();
+
+        if (anchorsOnUser) {
+          return [
+            ...(systemMessage ? [systemMessage] : []),
+            ...(summaryMessageFirst
+              ? [this.buildSummaryHumanMessage(undefined)]
+              : []),
+            ...this.buildUserAnchoredPromptCacheBody({
+              messages,
+              dynamicInstructions: shouldMoveDynamicInstructions
+                ? dynamicInstructions
+                : '',
+              hasSummaryBody,
+              ttl: this.getPromptCacheTtl(promptCacheProvider),
+            }),
+          ];
+        }
 
         const bodyWithSummary =
           hasSummaryBody && promptCacheProvider == null && !movedBedrockTail
@@ -1228,6 +1407,10 @@ export class AgentContext {
             bedrockCache ? 'cachePoint' : 'cache_control'
           );
         const system = room >= 1 ? systemMessage : buildSystem(false);
+        /** A system message in the history can carry its own checkpoint beside the Graph's two. */
+        if (bedrockCache && room < 0) {
+          body = dropEarliestCachePoints(body, -room);
+        }
         return system ? [system, ...body] : body;
       })
     ).withConfig({ runName: 'prompt' });
@@ -1299,11 +1482,17 @@ export class AgentContext {
     if (this.hasBedrockPromptCache()) {
       // The opening message is not an anchor, as for Anthropic.
       const bedrockTtl = this.getBedrockPromptCacheTtl();
+      /** Nova rejects a cache point on a tool result or a tool call. */
+      const options = { excludeToolTurns: isNovaModelId(this.getBedrockModel()) };
       return [
         ...stripBedrockCacheControl(stablePrefix.slice(0, 1)),
-        ...addBedrockTailCacheControl(stablePrefix.slice(1), bedrockTtl),
+        ...addBedrockTailWithinWindow(
+          stablePrefix.slice(1),
+          bedrockTtl,
+          options
+        ),
         ...tail,
-        ...addBedrockTailCacheControl(trailingMessages, bedrockTtl),
+        ...addBedrockTailCacheControl(trailingMessages, bedrockTtl, options),
       ];
     }
     const ttl = this.getPromptCacheTtl(promptCacheProvider);
@@ -1316,6 +1505,84 @@ export class AgentContext {
     );
 
     return [...cacheablePrefix, ...tail, ...cacheableTrailingMessages];
+  }
+
+  /**
+   * OpenAI models behind OpenRouter read a cached prefix back only from a
+   * system, user or tool breakpoint (observed in live probes; an assistant
+   * breakpoint gives nothing to read), so their volatile context follows the
+   * latest user message, which carries the conversation breakpoint.
+   */
+  private anchorsPromptCacheOnUser(
+    promptCacheProvider: PromptCacheProvider | undefined
+  ): boolean {
+    if (promptCacheProvider !== Providers.OPENROUTER) {
+      return false;
+    }
+    const model = (this.clientOptions as { model?: string } | undefined)?.model;
+    return (
+      typeof model === 'string' && model.toLowerCase().startsWith('openai/')
+    );
+  }
+
+  private buildUserAnchoredPromptCacheBody({
+    messages,
+    dynamicInstructions,
+    hasSummaryBody,
+    ttl,
+  }: {
+    messages: BaseMessage[];
+    dynamicInstructions: string;
+    hasSummaryBody: boolean;
+    ttl?: PromptCacheTtl;
+  }): BaseMessage[] {
+    const summary = hasSummaryBody
+      ? [this.buildSummaryHumanMessage(undefined)]
+      : [];
+    const dynamic =
+      dynamicInstructions !== '' ? [new HumanMessage(dynamicInstructions)] : [];
+    const anchorIndex = findLastIndex(messages, isUserMessage);
+
+    if (anchorIndex < 0) {
+      return [...summary, ...this.markPromptCacheTail(messages, ttl), ...dynamic];
+    }
+
+    const summaryFirst = this.summaryPrecedesMessages;
+    return [
+      ...(summaryFirst ? summary : []),
+      ...stripAnthropicCacheControl(messages.slice(0, anchorIndex)),
+      ...(!summaryFirst ? summary : []),
+      ...addTailCacheControl([messages[anchorIndex]], ttl),
+      ...dynamic,
+      ...this.markPromptCacheTail(messages.slice(anchorIndex + 1), ttl),
+    ];
+  }
+
+  /**
+   * Marks the last message these models can read a cached prefix back from.
+   * Assistant breakpoints give them nothing to read, so the marker passes
+   * over assistant messages, such as a predecessor agent's reply before a
+   * handoff cue, and a tail with nothing else to mark carries none.
+   */
+  private markPromptCacheTail(
+    messages: BaseMessage[],
+    ttl?: PromptCacheTtl
+  ): BaseMessage[] {
+    const stripped = stripAnthropicCacheControl(messages);
+    for (let index = stripped.length - 1; index >= 0; index--) {
+      if (stripped[index].getType() === 'ai') {
+        continue;
+      }
+      const [marked] = addTailCacheControl([stripped[index]], ttl);
+      if (hasCacheMarker(marked)) {
+        return [
+          ...stripped.slice(0, index),
+          marked,
+          ...stripped.slice(index + 1),
+        ];
+      }
+    }
+    return stripped;
   }
 
   private getPromptCacheDynamicTailIndex(
@@ -1419,8 +1686,12 @@ export class AgentContext {
       | undefined;
     return resolveBedrockPromptCacheTtl(
       bedrockOptions?.promptCacheTtl,
-      (bedrockOptions as { model?: string } | undefined)?.model
+      this.getBedrockModel()
     );
+  }
+
+  private getBedrockModel(): string | undefined {
+    return (this.clientOptions as { model?: string } | undefined)?.model;
   }
 
   private buildSystemMessage({
