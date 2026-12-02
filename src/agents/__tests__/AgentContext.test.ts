@@ -1,10 +1,18 @@
 // src/agents/__tests__/AgentContext.test.ts
-import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  HumanMessage,
+  ToolMessage,
+  SystemMessage,
+} from '@langchain/core/messages';
 import type { BaseMessage } from '@langchain/core/messages';
 import type * as t from '@/types';
 import { markTokenCounterCacheCompatible } from '@/llm/tokenCounterCacheCompatibility';
 import { buildSummaryCarrierText } from '@/summarization/shared';
-import { addBedrockCacheControl } from '@/messages/cache';
+import {
+  addBedrockCacheControl,
+  addBedrockTailCacheControl,
+} from '@/messages/cache';
 import { createTokenCounter } from '@/utils/tokens';
 import { Constants, Providers } from '@/common';
 import { AgentContext } from '../AgentContext';
@@ -470,6 +478,152 @@ describe('AgentContext', () => {
       );
     });
 
+    describe('Bedrock tail marker on a long history', () => {
+      const point = { cachePoint: { type: 'default', ttl: '1h' } };
+      const build = (
+        model = 'anthropic.claude-sonnet-4-5-20250929-v1:0'
+      ): AgentContext =>
+        createBasicContext({
+          agentConfig: {
+            provider: Providers.BEDROCK,
+            clientOptions: { model, promptCache: true },
+            instructions: 'Stable instructions',
+            additional_instructions: 'Per-turn context',
+          },
+        });
+      const turns = (count: number): BaseMessage[] =>
+        Array.from({ length: count }, (_, index) =>
+          index % 2 === 0
+            ? new HumanMessage(`Q${index}`)
+            : new AIMessage(`A${index}`)
+        );
+      const cachePoints = (messages: BaseMessage[]): number =>
+        JSON.stringify(messages).match(/"cachePoint"/g)?.length ?? 0;
+
+      it('strips a stale marker far back in the history', async () => {
+        const history = turns(30);
+        history[2] = new HumanMessage({
+          content: [{ type: 'text', text: 'Q2' }, point] as never,
+        });
+        history.push(new HumanMessage('Latest'));
+
+        const result = await build().systemRunnable!.invoke(history);
+
+        /** The system cache point, the end of the history and the latest message. */
+        expect(cachePoints(result)).toBe(3);
+        expect(JSON.stringify(result[3].content)).not.toContain('cachePoint');
+      });
+
+      it('drops the graph pass\'s earlier marker without rebuilding the history', async () => {
+        /** The graph's Bedrock pass also marks the human message that opened the previous turn. */
+        const history = addBedrockTailCacheControl(
+          [
+            ...turns(20),
+            ...turns(24).map((message, index) =>
+              index % 2 === 0
+                ? new AIMessage({
+                  content: '',
+                  tool_calls: [{ id: `r${index}`, name: 'step', args: {} }],
+                })
+                : new ToolMessage({ content: 'Done', tool_call_id: `r${index - 1}` })
+            ),
+            new AIMessage('Final'),
+            new HumanMessage('Latest'),
+          ].map((message, index) =>
+            index === 19 ? new HumanMessage('Previous question') : message
+          ),
+          undefined,
+          { maxCachePoints: 2 }
+        );
+        expect(cachePoints(history)).toBe(2);
+
+        const result = await build().systemRunnable!.invoke(history);
+
+        expect(cachePoints(result)).toBe(3);
+        /** Unmarked older messages pass through as they are. */
+        expect(result[2]).toBe(history[1]);
+        expect(result[10]).toBe(history[9]);
+        expect(result[20]).not.toBe(history[19]);
+        expect(JSON.stringify(result[20].content)).not.toContain('cachePoint');
+      });
+
+      it('keeps four cache points when the history brings a marked system message', async () => {
+        const hostSystem = new SystemMessage({
+          content: [{ type: 'text', text: 'Host rules' }, point] as never,
+        });
+        const marked = addBedrockTailCacheControl(
+          [hostSystem, ...turns(6), new HumanMessage('Latest')],
+          undefined,
+          { maxCachePoints: 2 }
+        );
+        expect(cachePoints(marked)).toBe(3);
+        const ctx = createBasicContext({
+          agentConfig: {
+            provider: Providers.BEDROCK,
+            clientOptions: {
+              model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+              promptCache: true,
+            },
+            instructions: 'Stable instructions',
+          },
+        });
+
+        const result = await ctx.systemRunnable!.invoke(marked);
+
+        /** The tools take the fourth one when the request is built. */
+        expect(cachePoints(result)).toBe(3);
+        expect(JSON.stringify(result[result.length - 1].content)).toContain(
+          'cachePoint'
+        );
+        expect(JSON.stringify(result[1].content)).toContain('cachePoint');
+      });
+
+      it('still anchors the history when its last messages cannot hold the marker', async () => {
+        const history = [
+          ...turns(20),
+          ...Array.from({ length: 10 }, () => new AIMessage('')),
+          new HumanMessage('Latest'),
+        ];
+
+        const result = await build().systemRunnable!.invoke(history);
+
+        expect(cachePoints(result)).toBe(3);
+        const anchored = result.findIndex((message) =>
+          JSON.stringify(message.content).includes('A19"},{"cachePoint')
+        );
+        expect(anchored).toBeGreaterThan(0);
+      });
+
+      it('keeps Nova cache points off the tool turns of the current run', async () => {
+        const toolLoop = [
+          new HumanMessage('Latest'),
+          new AIMessage({
+            content: '',
+            tool_calls: [{ id: 'call_1', name: 'search', args: { q: 'x' } }],
+          }),
+          new ToolMessage({ content: 'Result', tool_call_id: 'call_1' }),
+        ];
+        const history = [...turns(12), ...toolLoop];
+        const marked = (result: BaseMessage[]): string[] =>
+          result
+            .filter((message) =>
+              JSON.stringify(message.content).includes('cachePoint')
+            )
+            .map((message) => message.getType());
+
+        const nova = await build('us.amazon.nova-lite-v1:0')
+          .systemRunnable!.invoke(history);
+        const claude = await build().systemRunnable!.invoke(history);
+
+        /** The system message, the end of the history and the latest question. */
+        expect(marked(nova)).toEqual(['system', 'ai', 'human']);
+        expect(
+          JSON.stringify(nova[nova.length - 3].content)
+        ).toContain('cachePoint');
+        expect(marked(claude)).toEqual(['system', 'ai', 'tool']);
+      });
+    });
+
     describe('conversation_instructions', () => {
       const breakpoint = { type: 'ephemeral', ttl: '1h' };
       const bedrockOptions = {
@@ -574,6 +728,37 @@ describe('AgentContext', () => {
         );
       });
 
+      it('leaves the conversation block unmarked when the graph pass used two message cache points', async () => {
+        const ctx = createConversationContext({
+          provider: Providers.BEDROCK,
+          clientOptions: bedrockOptions,
+        });
+        const count = (messages: BaseMessage[]): number =>
+          JSON.stringify(messages).match(/"cachePoint"/g)?.length ?? 0;
+        const history = [
+          new HumanMessage('Q1'),
+          new AIMessage('A1'),
+          new HumanMessage('Q2'),
+        ];
+
+        const two = await ctx.systemRunnable!.invoke(
+          addBedrockTailCacheControl(history, undefined, { maxCachePoints: 2 })
+        );
+        const one = await ctx.systemRunnable!.invoke(
+          addBedrockTailCacheControl(history)
+        );
+
+        /** The tools take the fourth one when the request is built. */
+        expect(count(two)).toBe(3);
+        expect(JSON.stringify(two[0].content)).not.toContain(
+          'Conversation context"},{"cachePoint'
+        );
+        expect(count(one)).toBe(3);
+        expect(JSON.stringify(one[0].content)).toContain(
+          'Conversation context"},{"cachePoint'
+        );
+      });
+
       it('sends a compaction summary and an initial summary as the same first message', async () => {
         const compacted = createConversationContext({});
         compacted.setSummary('Checkpoint', 13);
@@ -594,21 +779,38 @@ describe('AgentContext', () => {
       });
     });
 
-    it('uses plain Bedrock system text when only dynamic system text exists', async () => {
-      const ctx = createBasicContext({
-        agentConfig: {
-          provider: Providers.BEDROCK,
-          clientOptions: {
-            model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
-            promptCache: true,
+    it('moves Bedrock per-turn text behind the history when there are no instructions', async () => {
+      const build = (dynamic: string): AgentContext =>
+        createBasicContext({
+          agentConfig: {
+            provider: Providers.BEDROCK,
+            clientOptions: {
+              model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+              promptCache: true,
+            },
+            instructions: undefined,
+            additional_instructions: dynamic,
           },
-          instructions: undefined,
-          additional_instructions: 'Dynamic only',
-        },
-      });
+        });
+      const history = (): BaseMessage[] => [
+        new HumanMessage('Q1'),
+        new AIMessage('A1'),
+        new HumanMessage('Q2'),
+      ];
+      const first = await build('Tail one').systemRunnable!.invoke(history());
+      const second = await build('Tail two').systemRunnable!.invoke(history());
 
-      const result = await ctx.systemRunnable!.invoke([]);
-      expect(result[0].content).toBe('Dynamic only');
+      /** No system message: per-turn text there would sit ahead of the history and miss its cache. */
+      expect(first[0].getType()).not.toBe('system');
+      expect(first.map((message) => message.content)).toEqual([
+        'Q1',
+        [{ type: 'text', text: 'A1' }, { cachePoint: { type: 'default', ttl: '1h' } }],
+        'Tail one',
+        [{ type: 'text', text: 'Q2' }, { cachePoint: { type: 'default', ttl: '1h' } }],
+      ]);
+      expect(JSON.stringify(second.slice(0, 2))).toBe(
+        JSON.stringify(first.slice(0, 2))
+      );
     });
 
     it('keeps non-cache providers as plain system text with promptCache-like options', async () => {

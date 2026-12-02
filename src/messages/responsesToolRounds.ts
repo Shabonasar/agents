@@ -37,22 +37,43 @@ const REPLAYABLE_ITEM_TYPES: ReadonlySet<string> = new Set([
 /** Largest serialized size of the items stored for one tool call. */
 const MAX_PROVIDER_ITEMS_CHARS = 512_000;
 
-function isReplayableProviderItems(
-  providerItems: t.ProviderOutputItems | undefined
-): providerItems is t.ProviderOutputItems {
-  if (
-    providerItems == null ||
-    typeof providerItems.origin !== 'string' ||
-    !Array.isArray(providerItems.items) ||
-    providerItems.items.length === 0
-  ) {
-    return false;
+function isReplayableItem(item: OutputItem | null | undefined): boolean {
+  return REPLAYABLE_ITEM_TYPES.has(item?.type ?? '');
+}
+
+/**
+ * Adds a value's serialized length to `total` without building the string:
+ * string lengths plus quotes, keys and separators, a fixed width per scalar.
+ * Stops counting once past the cap, so an oversized item costs no full walk.
+ */
+function addSerializedChars(value: unknown, total: number): number {
+  if (total > MAX_PROVIDER_ITEMS_CHARS) {
+    return total;
   }
-  return (
-    providerItems.items.every((item) =>
-      REPLAYABLE_ITEM_TYPES.has((item as { type?: string } | null)?.type ?? '')
-    ) && JSON.stringify(providerItems.items).length <= MAX_PROVIDER_ITEMS_CHARS
-  );
+  if (typeof value === 'string') {
+    return total + value.length + 2;
+  }
+  if (value == null || typeof value !== 'object') {
+    return total + 24;
+  }
+  let next = total + 2;
+  if (Array.isArray(value)) {
+    for (const element of value) {
+      next = addSerializedChars(element, next + 1);
+      if (next > MAX_PROVIDER_ITEMS_CHARS) {
+        return next;
+      }
+    }
+    return next;
+  }
+  const record = value as { [key: string]: unknown };
+  for (const key in record) {
+    next = addSerializedChars(record[key], next + key.length + 4);
+    if (next > MAX_PROVIDER_ITEMS_CHARS) {
+      return next;
+    }
+  }
+  return next;
 }
 
 export function getResponsesReplayOrigin(
@@ -67,8 +88,10 @@ export function getResponsesReplayOrigin(
 
 /**
  * Splits a finished tool round's output after every `function_call`, so each
- * stored call part carries the items that precede it; trailing items stay
- * with the last call.
+ * stored call part carries the items that precede it. Items after the last
+ * call are left out: text the model wrote after its calls is stored as a text
+ * part, which restores as its own message, and replaying it here as well would
+ * send it twice.
  */
 export function sliceResponsesToolRound(
   message: AIMessage
@@ -83,10 +106,19 @@ export function sliceResponsesToolRound(
     typeof metadata.created_at === 'number' ? metadata.created_at : undefined;
   const slices: t.ProviderOutputItemsEvent['tool_calls'] = [];
   let pending: OutputItem[] = [];
+  let pendingChars = 2;
+  let pendingReplayable = true;
   for (const item of output as OutputItem[]) {
     pending.push(item);
+    if (pendingReplayable) {
+      pendingReplayable = isReplayableItem(item);
+      pendingChars = addSerializedChars(item, pendingChars + 1);
+    }
     if (item.type !== 'function_call') {
       continue;
+    }
+    if (!pendingReplayable || pendingChars > MAX_PROVIDER_ITEMS_CHARS) {
+      return;
     }
     slices.push({
       id: item.call_id,
@@ -97,16 +129,10 @@ export function sliceResponsesToolRound(
       },
     });
     pending = [];
+    pendingChars = 2;
+    pendingReplayable = true;
   }
-  if (slices.length === 0) {
-    return;
-  }
-  slices[slices.length - 1].providerItems.items.push(...pending);
-  return slices.every(({ providerItems }) =>
-    isReplayableProviderItems(providerItems)
-  )
-    ? slices
-    : undefined;
+  return slices.length > 0 ? slices : undefined;
 }
 
 /**
@@ -128,23 +154,25 @@ export function alignProviderItemsWithCall(
   ) {
     return providerItems;
   }
-  const needsRewrite = (item: OutputItem): item is OutputItem & {
-    type: 'function_call';
-  } =>
-    item.type === 'function_call' &&
-    item.call_id === call.id &&
-    item.name !== call.name;
-  if (!providerItems.items.some(needsRewrite)) {
-    return providerItems;
+  /** One walk; the items are copied only from the first one rewritten. */
+  const items = providerItems.items;
+  let aligned: OutputItem[] | undefined;
+  let args: string | undefined;
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    if (
+      item.type === 'function_call' &&
+      item.call_id === call.id &&
+      item.name !== call.name
+    ) {
+      aligned ??= items.slice(0, index);
+      args ??= JSON.stringify(call.args);
+      aligned.push({ ...item, name: call.name, arguments: args });
+    } else {
+      aligned?.push(item);
+    }
   }
-  return {
-    ...providerItems,
-    items: providerItems.items.map((item) =>
-      needsRewrite(item)
-        ? { ...item, name: call.name, arguments: JSON.stringify(call.args) }
-        : item
-    ),
-  };
+  return aligned == null ? providerItems : { ...providerItems, items: aligned };
 }
 
 /**
@@ -158,24 +186,44 @@ export function restoreResponsesToolRound(
 ): void {
   const toolCalls = message.tool_calls ?? [];
   const first = slices[0];
-  if (first == null || slices.length !== toolCalls.length) {
+  if (
+    first == null ||
+    typeof first.origin !== 'string' ||
+    slices.length !== toolCalls.length
+  ) {
     return;
   }
+  /** One walk: each item is checked, sized and matched to the next call. */
   const items: OutputItem[] = [];
+  let callIndex = 0;
   for (const slice of slices) {
     if (
       slice == null ||
       slice.origin !== first.origin ||
-      !isReplayableProviderItems(slice)
+      !Array.isArray(slice.items) ||
+      slice.items.length === 0
     ) {
       return;
     }
-    items.push(...slice.items);
+    let chars = 2;
+    for (const item of slice.items) {
+      if (!isReplayableItem(item)) {
+        return;
+      }
+      if (
+        item.type === 'function_call' &&
+        item.call_id !== toolCalls[callIndex++]?.id
+      ) {
+        return;
+      }
+      chars = addSerializedChars(item, chars + 1);
+      if (chars > MAX_PROVIDER_ITEMS_CHARS) {
+        return;
+      }
+      items.push(item);
+    }
   }
-  const callIds = items.flatMap((item) =>
-    item.type === 'function_call' ? [item.call_id] : []
-  );
-  if (callIds.some((id, index) => id !== toolCalls[index].id)) {
+  if (callIndex !== toolCalls.length) {
     return;
   }
   const responseMetadata = {
@@ -236,24 +284,16 @@ function withProviderOutput(
  * Replays provider output only to the origin that produced it, and never
  * under ZDR (LangChain rebuilds those items without ids). A tool call message
  * left without output drops its empty text so no empty assistant message is
- * sent.
+ * sent. Applied per assistant message inside the request's existing
+ * projection pass; returns the message itself when nothing changes.
  */
-export function gateResponsesProviderOutput(
-  messages: BaseMessage[],
+export function createResponsesOutputGate(
   origin: string,
   zdrEnabled: boolean,
   nowSeconds: number
-): BaseMessage[] {
-  let gated: BaseMessage[] | undefined;
-  for (let index = 0; index < messages.length; index++) {
-    const message = messages[index];
-    const next = gateMessage(message, origin, zdrEnabled, nowSeconds);
-    if (next !== message) {
-      gated ??= [...messages];
-      gated[index] = next;
-    }
-  }
-  return gated ?? messages;
+): (message: AIMessage) => AIMessage {
+  return (message) =>
+    gateMessage(message, origin, zdrEnabled, nowSeconds) as AIMessage;
 }
 
 function gateMessage(
@@ -278,10 +318,15 @@ function gateMessage(
   if (zdrEnabled || messageOrigin !== origin || !Array.isArray(output)) {
     return withProviderOutput(message, undefined);
   }
-  const kept = output.filter(
-    (item) => !isStaleReasoningReference(item, metadata.created_at, nowSeconds)
-  );
-  return kept.length === output.length
-    ? message
-    : withProviderOutput(message, kept);
+  /** Copied only from the first stale reference, so a current output is not reallocated per request. */
+  let kept: OutputItem[] | undefined;
+  for (let index = 0; index < output.length; index++) {
+    const item = output[index];
+    if (isStaleReasoningReference(item, metadata.created_at, nowSeconds)) {
+      kept ??= output.slice(0, index);
+    } else {
+      kept?.push(item);
+    }
+  }
+  return kept == null ? message : withProviderOutput(message, kept);
 }

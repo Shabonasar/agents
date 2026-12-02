@@ -17,6 +17,33 @@ const createRunStep = (id: string): t.RunStep => ({
   usage: null,
 });
 
+describe('ContentAggregator image deltas', () => {
+  it.each([
+    'https://example.com/image.png',
+    { url: 'data:image/png;base64,AA==', detail: 'auto' },
+  ])('retains the first image URL payload %j across later updates', (image) => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    const id = 'image';
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: createRunStep(id),
+    });
+    for (const image_url of [image, 'replacement']) {
+      aggregateContent({
+        event: GraphEvents.ON_MESSAGE_DELTA,
+        data: {
+          id,
+          delta: { content: [{ type: ContentTypes.IMAGE_URL, image_url }] },
+        },
+      });
+      expect(contentParts[0]).toMatchObject({
+        type: ContentTypes.IMAGE_URL,
+        image_url: image,
+      });
+    }
+  });
+});
+
 describe('ContentAggregator empty deltas', () => {
   it('should ignore empty message delta content arrays', () => {
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -139,6 +166,90 @@ describe('ContentAggregator provider reasoning replay', () => {
 
     expect(anthropicPart.provider_replay?.anthropic?.blocks).toHaveLength(2);
     expect(bedrockPart.provider_replay?.bedrock?.blocks).toHaveLength(2);
+  });
+
+  it('leaves a replay read before a later delta, and the delta itself, as they were', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: createRunStep('step_snapshot'),
+    });
+    const delta = (provider_replay: t.ProviderReasoningReplay) =>
+      aggregateContent({
+        event: GraphEvents.ON_REASONING_DELTA,
+        data: {
+          id: 'step_snapshot',
+          delta: {
+            content: [{ type: ContentTypes.THINK, think: '', provider_replay }],
+          },
+        },
+      });
+    const first = bedrock({
+      type: ContentTypes.REASONING_CONTENT,
+      reasoningText: { text: 'first ' },
+    });
+    delta(first);
+    const snapshot = (contentParts[0] as t.ReasoningContentText).provider_replay;
+    delta(
+      bedrock({
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { text: 'second', signature: 'sig' },
+      })
+    );
+
+    expect(snapshot?.bedrock?.blocks).toEqual([
+      { type: ContentTypes.REASONING_CONTENT, reasoningText: { text: 'first ' } },
+    ]);
+    expect(first.bedrock.blocks[0].reasoningText).toEqual({ text: 'first ' });
+    expect(
+      (contentParts[0] as t.ReasoningContentText).provider_replay?.bedrock?.blocks
+    ).toEqual([
+      {
+        type: ContentTypes.REASONING_CONTENT,
+        reasoningText: { text: 'first second', signature: 'sig' },
+      },
+    ]);
+  });
+
+  it('merges a long streamed thought in time linear in its deltas', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: createRunStep('step_long'),
+    });
+    const chunk = 'x'.repeat(40);
+    const deltas = 8000;
+    const start = performance.now();
+    for (let i = 0; i < deltas; i++) {
+      aggregateContent({
+        event: GraphEvents.ON_REASONING_DELTA,
+        data: {
+          id: 'step_long',
+          delta: {
+            content: [
+              {
+                type: ContentTypes.THINK,
+                think: chunk,
+                provider_replay: anthropic({
+                  type: ContentTypes.THINKING,
+                  thinking: chunk,
+                }),
+              },
+            ],
+          },
+        },
+      });
+    }
+    const elapsed = performance.now() - start;
+
+    const blocks = (contentParts[0] as t.ReasoningContentText).provider_replay
+      ?.anthropic?.blocks;
+    expect(blocks).toHaveLength(1);
+    expect(
+      (blocks?.[0] as { thinking?: string } | undefined)?.thinking
+    ).toHaveLength(deltas * chunk.length);
+    /** A whole-replay copy per delta took ~640 ms here; the open-block copy takes ~2 ms. */
+    expect(elapsed).toBeLessThan(250);
   });
 });
 
@@ -1019,6 +1130,100 @@ describe('ContentAggregator physical content indices', () => {
         agentId: 'researcher',
       },
     });
+  });
+});
+
+describe('ContentAggregator tool round ids', () => {
+  const emptyToolStep = (id: string, roundId: string): t.RunStep => ({
+    id,
+    stepIndex: 0,
+    type: StepTypes.TOOL_CALLS,
+    index: 0,
+    roundId,
+    stepDetails: { type: StepTypes.TOOL_CALLS, tool_calls: [] },
+    usage: null,
+  });
+  const roundIds = (
+    contentParts: Array<t.MessageContentComplex | undefined>
+  ): Array<string | undefined> =>
+    contentParts.map(
+      (part) =>
+        (part as { tool_call?: t.ToolCallPart } | undefined)?.tool_call?.roundId
+    );
+
+  it('keeps the round id of a call whose first chunk was nameless', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: emptyToolStep('step_nameless', 'round_1'),
+    });
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_DELTA,
+      data: {
+        id: 'step_nameless',
+        delta: {
+          type: StepTypes.TOOL_CALLS,
+          tool_calls: [{ index: 0, args: '{"ledger":' }],
+        },
+      } as t.RunStepDeltaEvent,
+    });
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_DELTA,
+      data: {
+        id: 'step_nameless',
+        delta: {
+          type: StepTypes.TOOL_CALLS,
+          tool_calls: [
+            { index: 0, id: 'call_nameless', name: 'lookup', args: '1}' },
+          ],
+        },
+      } as t.RunStepDeltaEvent,
+    });
+    expect(roundIds(contentParts)).toEqual(['round_1']);
+
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_COMPLETED,
+      data: {
+        result: {
+          id: 'step_nameless',
+          index: 0,
+          type: 'tool_call',
+          tool_call: {
+            id: 'call_nameless',
+            name: 'lookup',
+            args: { ledger: 1 },
+            output: 'shelf 7',
+          },
+        } as t.ToolEndEvent,
+      },
+    });
+    expect(contentParts).toHaveLength(1);
+    expect(roundIds(contentParts)).toEqual(['round_1']);
+  });
+
+  it('keeps the round id of a call first created by its completion', () => {
+    const { contentParts, aggregateContent } = createContentAggregator();
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP,
+      data: emptyToolStep('step_completion_only', 'round_2'),
+    });
+    aggregateContent({
+      event: GraphEvents.ON_RUN_STEP_COMPLETED,
+      data: {
+        result: {
+          id: 'step_completion_only',
+          index: 0,
+          type: 'tool_call',
+          tool_call: {
+            id: 'call_completion_only',
+            name: 'lookup',
+            args: {},
+            output: 'shelf 3',
+          },
+        } as t.ToolEndEvent,
+      },
+    });
+    expect(roundIds(contentParts)).toEqual(['round_2']);
   });
 });
 
