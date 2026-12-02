@@ -2,6 +2,7 @@ import {
   AIMessage,
   HumanMessage,
   SystemMessage,
+  ToolMessage,
 } from '@langchain/core/messages';
 import {
   ConverseCommand,
@@ -86,6 +87,30 @@ describe('stripUnsupportedConversePrefill', () => {
       { role: 'user', content: [{ text: 'hi' }, cachePoint] },
     ]);
     expect(messages[0].content).toEqual([{ text: 'hi' }]);
+  });
+
+  test('moves the tail cache point past an earlier anchor that survives', () => {
+    const cachePoint = { cachePoint: { type: 'default' as const } };
+    const toolResult: Message = {
+      role: 'user',
+      content: [{ toolResult: { toolUseId: 't1', content: [{ text: 'ok' }] } }],
+    };
+    const messages: Message[] = [
+      { role: 'user', content: [{ text: 'hi' }, cachePoint] },
+      {
+        role: 'assistant',
+        content: [{ toolUse: { toolUseId: 't1', name: 'step', input: {} } }],
+      },
+      toolResult,
+      { role: 'assistant', content: [{ text: 'prefill' }, cachePoint] },
+    ];
+    const result = stripUnsupportedConversePrefill(
+      messages,
+      'anthropic.claude-haiku-5-5'
+    );
+    expect(result).toHaveLength(3);
+    expect(result[0]).toBe(messages[0]);
+    expect(result[2].content).toEqual([...toolResult.content!, cachePoint]);
   });
 
   test('leaves surviving cache points alone', () => {
@@ -233,6 +258,35 @@ describe('CustomChatBedrockConverse assistant prefill', () => {
       expect(sent).toHaveLength(2);
       expect(sent[0]).toContain('SIG');
       expect(sent[1]).not.toContain('SIG');
+    });
+
+    test('keeps the current turn\'s reasoning when retrying a tool loop', async () => {
+      const send = jest
+        .fn()
+        .mockRejectedValueOnce(rejection())
+        .mockResolvedValueOnce(converseResponse);
+      const toolLoop = [
+        ...signedHistory,
+        new AIMessage({
+          content: [
+            {
+              type: 'reasoning_content',
+              reasoningText: { text: 'Look it up.', signature: 'CURRENT' },
+            },
+          ],
+          tool_calls: [{ id: 'call_1', name: 'lookup', args: {} }],
+        }),
+        new ToolMessage({ tool_call_id: 'call_1', content: 'shelf 7' }),
+      ];
+
+      await retrying('anthropic.claude-haiku-4-5-20251001-v1:0', send).invoke(
+        toolLoop
+      );
+
+      const sent = sentMessages(send);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).not.toContain('SIG');
+      expect(sent[1]).toContain('CURRENT');
     });
 
     test('retries once on stream when nothing was emitted yet', async () => {
