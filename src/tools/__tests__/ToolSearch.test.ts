@@ -1623,6 +1623,127 @@ describe('tool_search mcp_server filtering', () => {
   });
 });
 
+describe('createToolSearch with a dispatcher', () => {
+  const registry = new Map([
+    [
+      'lookup_order_mcp_shop',
+      {
+        name: 'lookup_order_mcp_shop',
+        description: 'Looks up an order.',
+        parameters: { type: 'object', properties: { order: { type: 'string' } } },
+        defer_loading: true,
+      },
+    ],
+  ]);
+  const search = async (
+    toolDispatch?: string
+  ): Promise<{
+    tools: Array<{ name: string; parameters?: unknown }>;
+    call_with?: string;
+  }> =>
+    JSON.parse(
+      String(
+        await createToolSearch({
+          mode: 'local',
+          toolRegistry: registry as never,
+          mcpNameFormat: 'base',
+          toolDispatch,
+        }).invoke({ query: 'order' })
+      )
+    );
+
+  it('returns full names and schemas and points to the dispatcher', async () => {
+    const result = await search('call_tool');
+    expect(result.tools[0]).toMatchObject({
+      name: 'lookup_order_mcp_shop',
+      parameters: { properties: { order: { type: 'string' } } },
+    });
+    expect(result.call_with).toContain('call_tool');
+  });
+
+  it('keeps the plain output without a dispatcher', async () => {
+    const result = await search();
+    expect(result.tools[0].name).toBe('lookup_order');
+    expect(result.tools[0].parameters).toBeUndefined();
+    expect(result.call_with).toBeUndefined();
+  });
+
+  it('sends found deferred tools to the dispatcher and keeps an already-loaded hit direct', async () => {
+    const mixed = new Map([
+      ...registry,
+      [
+        'order_status',
+        {
+          name: 'order_status',
+          description: 'Order status.',
+          parameters: {
+            type: 'object',
+            properties: { order: { type: 'string' } },
+          },
+          defer_loading: false,
+        },
+      ],
+    ]);
+    const result = JSON.parse(
+      String(
+        await createToolSearch({
+          mode: 'local',
+          toolRegistry: mixed as never,
+          toolDispatch: 'call_tool',
+        }).invoke({ query: 'order_status order' })
+      )
+    ) as {
+      next?: string;
+      call_with?: string;
+      tools: Array<{ name: string; status: string; parameters?: unknown }>;
+    };
+
+    expect(result.tools.map(({ name, status }) => [name, status])).toEqual([
+      ['order_status', 'already_loaded'],
+      ['lookup_order_mcp_shop', 'loaded'],
+    ]);
+    expect(result.tools[0].parameters).toBeUndefined();
+    expect(result.tools[1].parameters).toBeDefined();
+    expect(result.next).toBeUndefined();
+    expect(result.call_with).toContain('status "loaded"');
+  });
+
+  it('keeps a found code-only tool with code execution, not the dispatcher', async () => {
+    const mixed = new Map([
+      ...registry,
+      [
+        'bulk_export',
+        {
+          name: 'bulk_export',
+          description: 'Export many order rows at once.',
+          parameters: { type: 'object', properties: {} },
+          defer_loading: true,
+          allowed_callers: ['code_execution'],
+        },
+      ],
+    ]);
+    const result = JSON.parse(
+      String(
+        await createToolSearch({
+          mode: 'local',
+          toolRegistry: mixed as never,
+          toolDispatch: 'call_tool',
+        }).invoke({ query: 'order' })
+      )
+    ) as {
+      call_with?: string;
+      tools: Array<{ name: string; parameters?: unknown }>;
+    };
+    const byName = new Map(result.tools.map((entry) => [entry.name, entry]));
+
+    expect(byName.get('lookup_order_mcp_shop')?.parameters).toBeDefined();
+    expect(byName.get('bulk_export')?.parameters).toBeUndefined();
+    expect(result.call_with).toContain(
+      'callable_from: code_execution only run from code execution'
+    );
+  });
+});
+
 describe('tool_search loaded status and already-loaded name hits', () => {
   const buildRegistry = () =>
     new Map(

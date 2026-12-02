@@ -872,6 +872,9 @@ function findLoadedNameHits(
   return hits;
 }
 
+/** Found tools stay out of the tool list; the model calls them through the dispatcher. */
+type SearchDispatch = { name: string; toolRegistry: t.LCToolRegistry };
+
 /**
  * Formats search results as structured JSON for efficient parsing.
  * @param searchResponse - The parsed search response
@@ -885,32 +888,55 @@ function formatSearchResults(
   nameFormat: t.McpNameFormat = 'full',
   notes: string[] = [],
   loadedStatusByTool?: ReadonlyMap<string, 'loaded' | 'already_loaded'>,
-  codeOnlyTools?: ReadonlySet<string>
+  codeOnlyTools?: ReadonlySet<string>,
+  dispatch?: SearchDispatch
 ): string {
   const { tool_references, total_tools_searched, pattern_used } =
     searchResponse;
-  const useFullName = nameFormat === 'full';
+  /** The dispatcher resolves exact registry names only. */
+  const useFullName = nameFormat === 'full' || dispatch != null;
   const isCodeOnly = (name: string): boolean => codeOnlyTools?.has(name) === true;
-  const next = tool_references.some((ref) => isCodeOnly(ref.tool_name))
+  const statusOf = (name: string): 'loaded' | 'already_loaded' =>
+    loadedStatusByTool?.get(name) ?? 'loaded';
+  /** Code-only tools are not dispatcher targets: they keep running from code execution. */
+  const isDispatched = (name: string): boolean =>
+    dispatch != null && statusOf(name) === 'loaded' && !isCodeOnly(name);
+  /** Found deferred tools stay out of the tool list: `call_with` replaces "call these directly". */
+  const dispatched = tool_references.some((ref) => isDispatched(ref.tool_name));
+  const hasCodeOnly = tool_references.some((ref) => isCodeOnly(ref.tool_name));
+  const next = hasCodeOnly
     ? TOOL_SEARCH_MIXED_GUIDANCE
     : TOOL_SEARCH_NEXT_GUIDANCE;
 
   const output = {
     found: tool_references.length,
-    ...(tool_references.length > 0 ? { next } : {}),
+    ...(tool_references.length > 0 && !dispatched ? { next } : {}),
     tools: tool_references.map((ref) => ({
       name: useFullName ? ref.tool_name : getBaseToolName(ref.tool_name),
       score: Number(ref.match_score.toFixed(2)),
       matched_in: ref.matched_field,
       snippet: ref.snippet,
-      status: loadedStatusByTool?.get(ref.tool_name) ?? 'loaded',
+      status: statusOf(ref.tool_name),
       ...(isCodeOnly(ref.tool_name)
         ? { callable_from: 'code_execution' as const }
         : {}),
+      ...(dispatch != null &&
+        isDispatched(ref.tool_name) && {
+        parameters: dispatch.toolRegistry.get(ref.tool_name)?.parameters ?? {
+          type: 'object',
+        },
+      }),
     })),
     total_searched: total_tools_searched,
     query: pattern_used,
     ...(notes.length > 0 ? { notes } : {}),
+    ...(dispatched && {
+      call_with: `Tools with status "loaded" are not in your tool list. Call one with ${dispatch.name}: "name" is the tool name, "arguments" its arguments as a JSON object string following "parameters".${
+        hasCodeOnly
+          ? ' Tools marked callable_from: code_execution only run from code execution.'
+          : ''
+      }`,
+    }),
   };
 
   return JSON.stringify(output, null, 2);
@@ -1010,7 +1036,8 @@ function formatServerListing(
   tools: t.ToolMetadata[],
   serverNames: string | string[],
   nameFormat: t.McpNameFormat = 'full',
-  notes: string[] = []
+  notes: string[] = [],
+  dispatcher?: string
 ): string {
   const servers = Array.isArray(serverNames) ? serverNames : [serverNames];
   const useFullName = nameFormat === 'full';
@@ -1058,7 +1085,10 @@ function formatServerListing(
     total_tools: tools.length,
     tools_by_server: toolsByServer,
     ...(notes.length > 0 ? { notes } : {}),
-    hint: `To use a tool, search for it by name (e.g., query: "${exampleToolName}") to load it.`,
+    hint:
+      dispatcher == null
+        ? `To use a tool, search for it by name (e.g., query: "${exampleToolName}") to load it.`
+        : `To use a tool, search for it by name (e.g., query: "${exampleToolName}") to get its parameters, then call it with ${dispatcher}.`,
   };
 
   return JSON.stringify(output, null, 2);
@@ -1112,7 +1142,11 @@ function createToolSearch(
     deferredToolsListing.length > 0
       ? `
 
-Deferred tools (search to load; \u2026 = has params, search first):
+Deferred tools (${
+  initParams.toolDispatch == null
+    ? 'search to load'
+    : `search, then call with ${initParams.toolDispatch}`
+}; \u2026 = has params, search first):
 ${deferredToolsListing}`
       : '';
 
@@ -1388,7 +1422,8 @@ ${mcpNote}${toolsListSection}
           deferredTools,
           activeServers,
           mcpNameFormat,
-          filterNotes
+          filterNotes,
+          initParams.toolDispatch
         );
 
         return [
@@ -1404,6 +1439,11 @@ ${mcpNote}${toolsListSection}
           },
         ];
       }
+
+      const dispatch =
+        initParams.toolDispatch == null
+          ? undefined
+          : { name: initParams.toolDispatch, toolRegistry };
 
       if (mode === 'local') {
         const searchResponse = performLocalSearch(
@@ -1445,7 +1485,8 @@ ${mcpNote}${toolsListSection}
           mcpNameFormat,
           filterNotes,
           loadedStatusByTool,
-          codeOnlyTools
+          codeOnlyTools,
+          dispatch
         );
         /** Load only the deferred tools the model was shown: loaded hits take display slots, and
          *  a tool loaded without being listed would be one the model never hears about. */
@@ -1529,7 +1570,7 @@ ${mcpNote}${toolsListSection}
         }
 
         const searchResponse = parseSearchResults(result.stdout);
-        const formattedOutput = `${warningMessage}${formatSearchResults(searchResponse, mcpNameFormat, filterNotes, undefined, codeOnlyTools)}`;
+        const formattedOutput = `${warningMessage}${formatSearchResults(searchResponse, mcpNameFormat, filterNotes, undefined, codeOnlyTools, dispatch)}`;
 
         return [
           formattedOutput,
