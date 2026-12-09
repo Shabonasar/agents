@@ -996,7 +996,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
   /** Whether the agent binds the dispatcher tool (`AgentInputs.toolDispatch`). */
   private toolDispatch: false | t.ToolDispatchOptions;
   /** Dispatcher calls by id: everything inside the node sees the target, results leave under this call. */
-  private dispatcherCalls = new Map<string, ModelToolCall>();
+  private dispatcherCalls = new Map<
+    string,
+    ModelToolCall & { targetArgs: string }
+  >();
   /** Reference to Graph's sessions map for automatic session injection */
   private sessions?: t.ToolSessionMap;
   /** Partition within `sessions` owned by this agent's execution profile. */
@@ -1686,7 +1689,21 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         return call;
       }
       if (resolved.modelCall != null) {
-        this.dispatcherCalls.set(call.id, resolved.modelCall);
+        const target = resolved.call;
+        // The args a completion reports for an unedited call (the event path
+        // coerces them to the schema), serialized before any hook runs, so an
+        // in-place edit shows up too.
+        const targetArgs =
+          this.eventDrivenMode && this.directToolNames?.has(target.name) !== true
+            ? this.coerceEventToolArgs(target.name, target.args)
+            : target.args;
+        this.dispatcherCalls.set(call.id, {
+          ...resolved.modelCall,
+          targetArgs: serializeToolContentBounded(
+            targetArgs,
+            this.maxToolResultChars
+          ),
+        });
         if (resolved.rewritten === true) {
           rewrites.set(call.id, resolved.modelCall);
         }
@@ -1710,10 +1727,16 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       return toolCall;
     }
     const { resolved_args, ...modelCall } = toolCall;
+    /** A hook or approval edit is persisted as it ran, as for a direct call;
+     *  otherwise the model's own bytes stay. */
+    const args =
+      toolCall.args === call.targetArgs
+        ? call.args
+        : { name: toolCall.name, arguments: toolCall.args };
     return {
       ...modelCall,
       name: call.name,
-      args: serializeToolContentBounded(call.args, this.maxToolResultChars),
+      args: serializeToolContentBounded(args, this.maxToolResultChars),
       dispatched: {
         name: toolCall.name,
         args: toolCall.args,
@@ -6340,27 +6363,24 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
       const replayCallPositions = new Map(
         toolCalls.map((call, i) => [call, i])
       );
-      const pendingCalls =
-        toolCalls.filter((call) => {
-          /**
-           * Filter out:
-           * 1. Already processed tool calls (present in toolMessageIds)
-           * 2. Server tool calls (e.g., web_search with IDs starting with 'srvtoolu_')
-           *    which are executed by the provider's API and don't require invocation
-           */
-          return (
-            (call.id == null ||
-              call.id === '' ||
-              !toolMessageIds.has(call.id)) &&
-            !(
-              call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ??
-              false
-            )
-          );
-        });
-      const filteredCalls = pendingCalls.filter(
-        (call) => !refusedDispatches.has(call.id ?? '')
-      );
+      const refusedCalls = new Map<string, ToolCall>();
+      const filteredCalls = toolCalls.filter((call) => {
+        /**
+         * Filter out:
+         * 1. Already processed tool calls (present in toolMessageIds)
+         * 2. Server tool calls (e.g., web_search with IDs starting with 'srvtoolu_')
+         *    which are executed by the provider's API and don't require invocation
+         * 3. Refused dispatcher calls, answered with an error below
+         */
+        const pending =
+          (call.id == null || call.id === '' || !toolMessageIds.has(call.id)) &&
+          !(call.id?.startsWith(Constants.ANTHROPIC_SERVER_TOOL_PREFIX) ?? false);
+        if (pending && refusedDispatches.has(call.id ?? '')) {
+          refusedCalls.set(call.id!, call);
+          return false;
+        }
+        return pending;
+      });
 
       /**
        * Synthesize error results for `invalid_tool_calls` — calls whose
@@ -6413,13 +6433,10 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
             tool_call_id: call.id!,
           })
       );
-      const refusedCalls = new Map<string, ToolCall>();
-      for (const call of pendingCalls) {
-        const error = refusedDispatches.get(call.id ?? '');
-        if (error != null) {
-          refusedCalls.set(call.id!, call);
-          invalidCallResults.push(this.createRefusedToolMessage(call, error));
-        }
+      for (const [id, call] of refusedCalls) {
+        invalidCallResults.push(
+          this.createRefusedToolMessage(call, refusedDispatches.get(id) ?? '')
+        );
       }
 
       /**
